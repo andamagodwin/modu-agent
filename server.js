@@ -3,7 +3,7 @@ const cors = require("cors");
 const { spawn } = require("child_process");
 const fs = require("fs");
 const path = require("path");
-const { generateAppTsx } = require("./generateAppTsx");
+const { callAi } = require("./aiClient");
 
 const app = express();
 app.use(cors());
@@ -107,8 +107,8 @@ app.get("/sessions/:id/logs", (req, res) => {
   res.type("text/plain").send(tail);
 });
 
-// POST /sessions/:id/prompt -> overwrite App.tsx with prompt-based template
-app.post("/sessions/:id/prompt", (req, res) => {
+// POST /sessions/:id/prompt -> AI-powered App.tsx update
+app.post("/sessions/:id/prompt", async (req, res) => {
   const sessionId = safeSessionId(req.params.id);
   const prompt = (req.body?.prompt || "").trim();
 
@@ -123,14 +123,59 @@ app.post("/sessions/:id/prompt", (req, res) => {
   }
 
   const appTsxPath = path.join(appDir, "App.tsx");
+  const aiOutputPath = path.join(LOGS_DIR, `${sessionId}.ai.txt`);
+
+  // Read current App.tsx
+  let currentContent = "";
+  try {
+    currentContent = fs.readFileSync(appTsxPath, "utf-8");
+  } catch {
+    // File may not exist yet on first prompt — that's OK
+  }
 
   try {
-    fs.writeFileSync(appTsxPath, generateAppTsx(prompt), "utf-8");
-    res.json({ success: true, message: "App updated", sessionId });
+    const result = await callAi(prompt, currentContent);
+
+    // Always save raw AI output for debugging
+    fs.writeFileSync(aiOutputPath, result.rawAiOutput, "utf-8");
+
+    // Overwrite App.tsx with AI-generated content
+    fs.writeFileSync(appTsxPath, result.content, "utf-8");
+
+    res.json({
+      success: true,
+      sessionId,
+      updatedFiles: ["App.tsx"],
+      notes: result.notes,
+    });
   } catch (err) {
-    console.error(`[prompt] Failed to write App.tsx for ${sessionId}:`, err);
-    res.status(500).json({ error: "Failed to update App.tsx", sessionId });
+    console.error(`[prompt] AI error for ${sessionId}:`, err.message);
+
+    // Save raw output for debugging if available
+    if (err.rawAiOutput) {
+      fs.writeFileSync(aiOutputPath, err.rawAiOutput, "utf-8");
+    }
+
+    res.status(502).json({
+      error: "AI failed to generate valid code",
+      detail: err.message,
+      sessionId,
+      aiOutputSaved: !!err.rawAiOutput,
+    });
   }
+});
+
+// GET /sessions/:id/ai-output -> last raw AI output (debugging)
+app.get("/sessions/:id/ai-output", (req, res) => {
+  const sessionId = safeSessionId(req.params.id);
+  const file = path.join(LOGS_DIR, `${sessionId}.ai.txt`);
+
+  if (!fs.existsSync(file)) {
+    return res.status(404).json({ error: "No AI output found", sessionId });
+  }
+
+  const content = fs.readFileSync(file, "utf-8");
+  res.type("text/plain").send(content);
 });
 
 // Simple health check
