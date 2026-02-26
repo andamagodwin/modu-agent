@@ -1,0 +1,115 @@
+const express = require("express");
+const cors = require("cors");
+const { spawn } = require("child_process");
+const fs = require("fs");
+const path = require("path");
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+const MODU_ROOT = "/opt/modu";
+const SESSIONS_DIR = path.join(MODU_ROOT, "sessions");
+const LOGS_DIR = path.join(MODU_ROOT, "logs");
+const START_SCRIPT = path.join(MODU_ROOT, "start-expo-tunnel.sh");
+
+fs.mkdirSync(SESSIONS_DIR, { recursive: true });
+fs.mkdirSync(LOGS_DIR, { recursive: true });
+
+function safeSessionId(input) {
+  // allow letters, numbers, dash only
+  return String(input || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, "")
+    .slice(0, 40);
+}
+
+function generateSessionId() {
+  return `modu-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function extractExpoUrl(text) {
+  const m = text.match(/exp(s)?:\/\/[^\s]+/);
+  return m ? m[0] : null;
+}
+
+// POST /sessions -> starts expo + returns URL
+app.post("/sessions", (req, res) => {
+  const requested = safeSessionId(req.body?.name);
+  const sessionId = requested || generateSessionId();
+
+  const sessionLog = path.join(LOGS_DIR, `${sessionId}.log`);
+  const out = fs.createWriteStream(sessionLog, { flags: "a" });
+
+  const child = spawn("bash", [START_SCRIPT, sessionId], {
+    cwd: MODU_ROOT,
+    env: process.env,
+  });
+
+  let responded = false;
+  let buffer = "";
+
+  const maybeRespond = () => {
+    if (responded) return;
+
+    // Strip ANSI escape codes (color codes)
+    const clean = buffer.replace(/\x1b\[[0-9;]*m/g, "");
+    const url = extractExpoUrl(clean);
+
+    if (url) {
+      responded = true;
+      res.json({ sessionId, expoUrl: url, logFile: sessionLog });
+    }
+  };
+
+  child.stdout.on("data", (data) => {
+    const s = data.toString();
+    buffer += s;
+    out.write(s);
+    maybeRespond();
+  });
+
+  child.stderr.on("data", (data) => {
+    const s = data.toString();
+    buffer += s;
+    out.write(s);
+    maybeRespond();
+  });
+
+  child.on("close", (code) => {
+    out.write(`\n[process exited with code ${code}]\n`);
+    out.end();
+
+    if (!responded) {
+      responded = true;
+      res.status(500).json({
+        error: "Failed to start session (no Expo URL found). Check logs.",
+        sessionId,
+        logFile: sessionLog,
+      });
+    }
+  });
+});
+
+// GET /sessions/:id/logs -> last N lines
+app.get("/sessions/:id/logs", (req, res) => {
+  const sessionId = safeSessionId(req.params.id);
+  const file = path.join(LOGS_DIR, `${sessionId}.log`);
+
+  if (!fs.existsSync(file)) {
+    return res.status(404).json({ error: "Log not found" });
+  }
+
+  const lines = Number(req.query.lines || 200);
+  const content = fs.readFileSync(file, "utf-8");
+  const tail = content.split("\n").slice(-lines).join("\n");
+  res.type("text/plain").send(tail);
+});
+
+// Simple health check
+app.get("/health", (_req, res) => res.json({ ok: true }));
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => {
+  console.log(`MODU agent API running on :${PORT}`);
+});
