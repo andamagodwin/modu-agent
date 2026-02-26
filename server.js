@@ -178,6 +178,44 @@ app.get("/sessions/:id/ai-output", (req, res) => {
   res.type("text/plain").send(content);
 });
 
+// DELETE /sessions/:id -> stop a running Expo session
+app.delete("/sessions/:id", (req, res) => {
+  const sessionId = safeSessionId(req.params.id);
+  const sessionDir = path.join(SESSIONS_DIR, sessionId);
+  const stopScript = path.join(MODU_ROOT, "stop-expo-session.sh");
+
+  if (!fs.existsSync(sessionDir)) {
+    return res.status(404).json({ error: "Session not found", sessionId });
+  }
+
+  const child = spawn("bash", [stopScript, sessionId], {
+    cwd: MODU_ROOT,
+    env: process.env,
+  });
+
+  let output = "";
+
+  child.stdout.on("data", (data) => {
+    output += data.toString();
+  });
+
+  child.stderr.on("data", (data) => {
+    output += data.toString();
+  });
+
+  child.on("close", (code) => {
+    if (code === 0) {
+      res.json({ success: true, sessionId, message: "Session stopped" });
+    } else {
+      res.status(500).json({
+        error: "Failed to stop session",
+        sessionId,
+        detail: output.trim(),
+      });
+    }
+  });
+});
+
 // Simple health check
 app.get("/health", (_req, res) => res.json({ ok: true }));
 
