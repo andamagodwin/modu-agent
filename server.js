@@ -3,6 +3,7 @@ const cors = require("cors");
 const { spawn } = require("child_process");
 const fs = require("fs");
 const path = require("path");
+const { generateAppTsx } = require("./generateAppTsx");
 
 const app = express();
 app.use(cors());
@@ -104,6 +105,32 @@ app.get("/sessions/:id/logs", (req, res) => {
   const content = fs.readFileSync(file, "utf-8");
   const tail = content.split("\n").slice(-lines).join("\n");
   res.type("text/plain").send(tail);
+});
+
+// POST /sessions/:id/prompt -> overwrite App.tsx with prompt-based template
+app.post("/sessions/:id/prompt", (req, res) => {
+  const sessionId = safeSessionId(req.params.id);
+  const prompt = (req.body?.prompt || "").trim();
+
+  if (!prompt) {
+    return res.status(400).json({ error: "prompt is required" });
+  }
+
+  const appDir = path.join(SESSIONS_DIR, sessionId, "app");
+
+  if (!fs.existsSync(appDir)) {
+    return res.status(404).json({ error: "Session not found", sessionId });
+  }
+
+  const appTsxPath = path.join(appDir, "App.tsx");
+
+  try {
+    fs.writeFileSync(appTsxPath, generateAppTsx(prompt), "utf-8");
+    res.json({ success: true, message: "App updated", sessionId });
+  } catch (err) {
+    console.error(`[prompt] Failed to write App.tsx for ${sessionId}:`, err);
+    res.status(500).json({ error: "Failed to update App.tsx", sessionId });
+  }
 });
 
 // Simple health check
