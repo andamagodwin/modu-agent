@@ -6,13 +6,22 @@ const path = require("path");
 const { callAi } = require("./aiClient");
 
 const app = express();
-app.use(cors());
+
+// Enhanced CORS configuration to allow MODU mobile app to fetch bundles
+app.use(cors({
+  origin: '*',
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
+  credentials: false
+}));
+
 app.use(express.json());
 
 const MODU_ROOT = "/opt/modu";
 const SESSIONS_DIR = path.join(MODU_ROOT, "sessions");
 const LOGS_DIR = path.join(MODU_ROOT, "logs");
-const START_SCRIPT = path.join(MODU_ROOT, "start-expo-tunnel.sh");
+const SCRIPTS_DIR = path.join(MODU_ROOT, "scripts");
+const START_SCRIPT = path.join(SCRIPTS_DIR, "start-expo-dev-client.sh");
 
 fs.mkdirSync(SESSIONS_DIR, { recursive: true });
 fs.mkdirSync(LOGS_DIR, { recursive: true });
@@ -29,12 +38,32 @@ function generateSessionId() {
   return `modu-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
-function extractExpoUrl(text) {
-  const m = text.match(/exp(s)?:\/\/[^\s]+/);
-  return m ? m[0] : null;
+function extractMetadataFromOutput(text) {
+  // Extract bundle and websocket URLs from script output
+  const bundleMatch = text.match(/MODU_BUNDLE_URL=(.+)/);
+  const websocketMatch = text.match(/MODU_WEBSOCKET_URL=(.+)/);
+  const readyMatch = text.match(/MODU_METRO_READY=true/);
+  
+  return {
+    bundleUrl: bundleMatch ? bundleMatch[1].trim() : null,
+    websocketUrl: websocketMatch ? websocketMatch[1].trim() : null,
+    ready: !!readyMatch
+  };
 }
 
-// POST /sessions -> starts expo + returns URL
+function getSessionMetadata(sessionId) {
+  const metadataFile = path.join(SESSIONS_DIR, sessionId, "metadata.json");
+  if (fs.existsSync(metadataFile)) {
+    try {
+      return JSON.parse(fs.readFileSync(metadataFile, "utf-8"));
+    } catch (err) {
+      console.error(`[metadata] Failed to parse ${metadataFile}:`, err.message);
+    }
+  }
+  return null;
+}
+
+// POST /sessions -> starts expo dev-client + returns bundle/websocket URLs
 app.post("/sessions", (req, res) => {
   const requested = safeSessionId(req.body?.name);
   const sessionId = requested || generateSessionId();
@@ -55,11 +84,19 @@ app.post("/sessions", (req, res) => {
 
     // Strip ANSI escape codes (color codes)
     const clean = buffer.replace(/\x1b\[[0-9;]*m/g, "");
-    const url = extractExpoUrl(clean);
+    const metadata = extractMetadataFromOutput(clean);
 
-    if (url) {
+    if (metadata.ready && metadata.bundleUrl && metadata.websocketUrl) {
       responded = true;
-      res.json({ sessionId, expoUrl: url, logFile: sessionLog });
+      res.json({
+        status: "running",
+        sessionId,
+        preview: {
+          bundleUrl: metadata.bundleUrl,
+          websocketUrl: metadata.websocketUrl
+        },
+        logFile: sessionLog
+      });
     }
   };
 
@@ -84,7 +121,7 @@ app.post("/sessions", (req, res) => {
     if (!responded) {
       responded = true;
       res.status(500).json({
-        error: "Failed to start session (no Expo URL found). Check logs.",
+        error: "Failed to start session (Metro bundler not ready). Check logs.",
         sessionId,
         logFile: sessionLog,
       });
@@ -176,6 +213,45 @@ app.get("/sessions/:id/ai-output", (req, res) => {
 
   const content = fs.readFileSync(file, "utf-8");
   res.type("text/plain").send(content);
+});
+
+// GET /sessions/:id/preview-status -> check if Metro bundler is ready
+app.get("/sessions/:id/preview-status", (req, res) => {
+  const sessionId = safeSessionId(req.params.id);
+  const metadata = getSessionMetadata(sessionId);
+  
+  if (!metadata) {
+    return res.status(404).json({
+      error: "Session not found or metadata unavailable",
+      sessionId,
+      ready: false
+    });
+  }
+  
+  // Check if the expo process is still running
+  const expoPid = metadata.expoPid;
+  let isRunning = false;
+  
+  if (expoPid) {
+    try {
+      process.kill(expoPid, 0); // Signal 0 checks if process exists
+      isRunning = true;
+    } catch (err) {
+      isRunning = false;
+    }
+  }
+  
+  res.json({
+    sessionId,
+    ready: isRunning,
+    status: isRunning ? "running" : "stopped",
+    preview: {
+      bundleUrl: metadata.bundleUrl,
+      websocketUrl: metadata.websocketUrl
+    },
+    port: metadata.port,
+    startedAt: metadata.startedAt
+  });
 });
 
 // DELETE /sessions/:id -> stop a running Expo session
