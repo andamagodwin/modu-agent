@@ -10,9 +10,10 @@ app.use(cors());
 app.use(express.json());
 
 const MODU_ROOT = "/opt/modu";
+const SCRIPTS_DIR = path.join(MODU_ROOT, "scripts");
 const SESSIONS_DIR = path.join(MODU_ROOT, "sessions");
 const LOGS_DIR = path.join(MODU_ROOT, "logs");
-const START_SCRIPT = path.join(MODU_ROOT, "start-expo-tunnel.sh");
+const START_SCRIPT = path.join(SCRIPTS_DIR, "start-expo-tunnel.sh");
 
 fs.mkdirSync(SESSIONS_DIR, { recursive: true });
 fs.mkdirSync(LOGS_DIR, { recursive: true });
@@ -182,7 +183,7 @@ app.get("/sessions/:id/ai-output", (req, res) => {
 app.delete("/sessions/:id", (req, res) => {
   const sessionId = safeSessionId(req.params.id);
   const sessionDir = path.join(SESSIONS_DIR, sessionId);
-  const stopScript = path.join(MODU_ROOT, "stop-expo-session.sh");
+  const stopScript = path.join(SCRIPTS_DIR, "stop-expo-session.sh");
 
   if (!fs.existsSync(sessionDir)) {
     return res.status(404).json({ error: "Session not found", sessionId });
